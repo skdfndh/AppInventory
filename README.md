@@ -4,6 +4,10 @@
 
 当前版本 **1.0.0**，面向 Windows 10/11 x64。日常清单保持只读；独立卸载实验室只接受本工具创建的专用测试应用。
 
+[下载 Windows 发行包](https://github.com/skdfndh/AppInventory/releases/latest) · [查看操作说明](app-inventory/README.md) · [版本记录](CHANGELOG.md)
+
+首次使用可以先查看安装清单，再指定要扫描的目录。导出前请检查清单中是否包含本机路径和个人信息。
+
 ## 能做什么
 
 - 读取桌面与商店/MSIX 应用，搜索、筛选并按版本、空间和关联数量排序。
