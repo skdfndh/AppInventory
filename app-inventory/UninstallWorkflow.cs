@@ -10,7 +10,7 @@ using UninstallTools.Junk.Finders.Drive;
 
 namespace AppInventory;
 
-internal enum UninstallStatus { Prepared, Running, Cancelled, Failed, RebootRequired, Unconfirmed, Verified }
+internal enum UninstallStatus { Prepared, Running, Cancelled, Failed, RebootRequired, Unconfirmed, Verified, Starting }
 internal sealed record WorkflowPlan(InstalledSnapshot Installation, UninstallCommand Command, string ExecutableHash,
     string Signature, string MainExecutable, string MainHash, PackageSnapshot Package = null)
 {
@@ -20,7 +20,7 @@ internal sealed record WorkflowResult(UninstallStatus Status, int? ExitCode, str
 {
     public string Label => Status switch
     {
-        UninstallStatus.Prepared => "等待确认", UninstallStatus.Running => "卸载器仍在运行", UninstallStatus.Cancelled => "已取消",
+        UninstallStatus.Starting => "启动结果待核对", UninstallStatus.Prepared => "等待确认", UninstallStatus.Running => "卸载器仍在运行", UninstallStatus.Cancelled => "已取消",
         UninstallStatus.Failed => "卸载失败", UninstallStatus.RebootRequired => "等待重启", UninstallStatus.Verified => "已核验卸载", _ => "结果待确认"
     };
 }
@@ -130,6 +130,15 @@ internal sealed partial class UninstallWorkflow
                     || UninstallFiles.Hash(plan.Command.Executable) != plan.ExecutableHash
                     || plan.MainExecutable.Length > 0 && UninstallFiles.Hash(plan.MainExecutable) != plan.MainHash)
                     throw new InvalidOperationException("安装记录、卸载器或主程序已改变，必须重新预检和确认。");
+                var previous = _state;
+                try
+                {
+                    // 先留下执行意图，进程启动与身份落盘之间中断时仍能阻止重复执行。
+                    _state = _state with { StartedAt = DateTimeOffset.UtcNow,
+                        Result = new(UninstallStatus.Starting, null, "执行意图已保存；启动结果未落盘前，禁止再次卸载或处理残留。") };
+                    Record("准备执行", "本次确认已保存，尚未取得可核对的执行结果。");
+                }
+                catch { _state = previous; throw; }
                 _livePlan = false;
                 _completion = Task.Run(() => plan.Package == null ? RunAsync(elevate, lease) : RunPackageAsync(lease));
                 completion = _completion;
@@ -378,7 +387,9 @@ internal sealed partial class UninstallWorkflow
     {
         RecheckRegistryCore();
         var status = State.Result.Status;
-        if (status == UninstallStatus.Running && !ProcessMatches(State))
+        if (status == UninstallStatus.Starting && HasRebooted(State))
+            _state = _state with { Result = new(UninstallStatus.Unconfirmed, null, "系统已重新启动，解除执行占用；原卸载结果仍未确认，禁止清理。") };
+        else if (status == UninstallStatus.Running && !ProcessMatches(State))
             _state = _state with { Result = new(UninstallStatus.Unconfirmed, null, "原进程已结束，但没有已保存的退出结果，禁止清理。") };
         else if (status == UninstallStatus.Verified && !VerifyEvidence())
             _state = _state with { Result = new(UninstallStatus.Unconfirmed, State.Result.ExitCode, "历史成功结论与当前安装状态不符，禁止清理。") };
@@ -422,11 +433,17 @@ internal sealed partial class UninstallWorkflow
         try
         {
             foreach (var id in ListTasks(_fixture))
-                if (ProcessMatches(Open(id, _fixture).State)) throw new InvalidOperationException("卸载任务仍在运行，禁止并发卸载或残留操作。");
+                if (BlocksExecution(Open(id, _fixture).State)) throw new InvalidOperationException("存在运行中或启动结果未明的卸载任务，禁止并发卸载或残留操作；启动结果未明时需在重启后复核。");
             return lease;
         }
         catch { lease.Dispose(); throw; }
     }
+
+    private static bool HasRebooted(WorkflowState state) => state.StartedAt.HasValue
+        && DateTimeOffset.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64) > state.StartedAt.Value;
+
+    private static bool BlocksExecution(WorkflowState state) =>
+        state.Result.Status == UninstallStatus.Starting && !HasRebooted(state) || ProcessMatches(state);
 
     private static bool ProcessMatches(WorkflowState state)
     {

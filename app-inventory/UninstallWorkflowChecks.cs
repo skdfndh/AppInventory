@@ -221,6 +221,12 @@ internal static class UninstallWorkflowChecks
         workflow.Recheck();
         check(UninstallWorkflow.Open(workflow.State.Id, true).State.Result.Status == UninstallStatus.Prepared
             && File.Exists(interruptedWrites[0]), "任务记录解除占用后可以重试保存，保留中断证据且不自动执行历史计划");
+        using (var held = new FileStream(taskPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            check(Rejected(() => Execute(workflow)) && File.Exists(success.MainPath)
+                && workflow.State.Result.Status == UninstallStatus.Prepared
+                && UninstallWorkflow.Open(workflow.State.Id, true).State.Result.Status == UninstallStatus.Prepared,
+                "执行意图保存失败时不启动卸载器，内存和磁盘均保留原计划，可解除占用后重试");
+
         check(Rejected(() => workflow.ExecuteAsync("错误名称", true, false, default).GetAwaiter().GetResult())
             && Rejected(() => workflow.ExecuteAsync(success.Row.Name, false, false, default).GetAwaiter().GetResult()) && File.Exists(success.MainPath),
             "未输入精确名称或未确认风险时不启动卸载器");
@@ -313,6 +319,49 @@ internal static class UninstallWorkflowChecks
         SaveSyntheticState(staleSuccess, staleSuccess.State with { Result = new(UninstallStatus.Running, null, "模拟中断"), ProcessId = int.MaxValue, ProcessStartTicks = 1 });
         var stopped = UninstallWorkflow.Open(staleSuccess.State.Id, true); stopped.Recheck();
         check(stopped.State.Result.Status == UninstallStatus.Unconfirmed, "没有保存退出结果的中断进程不补报成功");
+
+        using var isolationFixture = new Fixture("normal");
+        var isolationTask = UninstallWorkflow.Prepare(isolationFixture.Row, true);
+        using var restoreFixture = new Fixture("normal");
+        var restoreTask = UninstallWorkflow.Prepare(restoreFixture.Row, true);
+        if (Execute(isolationTask).Status != UninstallStatus.Verified || Execute(restoreTask).Status != UninstallStatus.Verified)
+            throw new InvalidOperationException("启动中断检查的残留夹具未完成卸载。");
+        isolationTask.PreviewResiduals(default); restoreTask.PreviewResiduals(default); restoreTask.Isolate(true);
+        using var uncertainFixture = new Fixture("delay");
+        var uncertain = UninstallWorkflow.Prepare(uncertainFixture.Row, true);
+        var intent = uncertain.State with { StartedAt = DateTimeOffset.UtcNow,
+            Result = new(UninstallStatus.Starting, null, "模拟启动后尚未保存进程身份时中断") };
+        SaveSyntheticState(uncertain, intent);
+        using var independent = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            uncertain.State.Plan.Command.Executable, uncertain.State.Plan.Command.Arguments) { UseShellExecute = false })
+            ?? throw new IOException("专用延迟进程未启动。");
+        try
+        {
+            var unknown = UninstallWorkflow.Open(uncertain.State.Id, true);
+            unknown.Recheck();
+            using var nextFixture = new Fixture("normal");
+            var next = UninstallWorkflow.Prepare(nextFixture.Row, true);
+            check(unknown.State.Result.Status == UninstallStatus.Starting && unknown.State.ProcessId == null
+                && Rejected(() => Execute(unknown)), "启动结果未明的历史任务不自动恢复执行授权");
+            check(Rejected(() => Execute(next)) && File.Exists(nextFixture.MainPath),
+                "没有进程身份的执行意图也阻止第二项卸载，不能仅依赖进程匹配");
+            check(Rejected(() => isolationTask.Isolate(true)) && Directory.Exists(isolationFixture.DirectoryPath)
+                && Rejected(() => restoreTask.Restore()) && Directory.Exists(restoreTask.Quarantine),
+                "启动结果未明时全局阻断原本可执行的目录隔离及恢复");
+            independent.WaitForExit();
+            check(Rejected(() => Execute(next)), "专用卸载器自行退出仍不能推断未记录的结果，继续阻止并发");
+            SaveSyntheticState(unknown, unknown.State with { StartedAt = DateTimeOffset.UtcNow
+                - TimeSpan.FromMilliseconds(Environment.TickCount64) - TimeSpan.FromMinutes(1) });
+            unknown = UninstallWorkflow.Open(uncertain.State.Id, true); unknown.Recheck();
+            check(unknown.State.Result.Status == UninstallStatus.Unconfirmed && Rejected(() => unknown.PreviewResiduals(default)),
+                "模拟系统重启仅解除启动占用，保留结果未确认且不开放残留清理");
+            check(Execute(next).Status == UninstallStatus.Verified, "重启复核后可单独确认并执行新的独立任务");
+        }
+        finally
+        {
+            independent.WaitForExit();
+            SaveSyntheticState(uncertain, intent with { Result = new(UninstallStatus.Unconfirmed, null, "专用中断检查结束") });
+        }
 
         using var changedEntry = new Fixture("normal");
         var pending = UninstallWorkflow.Prepare(changedEntry.Row, true);
